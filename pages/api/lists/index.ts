@@ -1,43 +1,45 @@
-import { getServerSession } from 'next-auth/next';
-import type { NextApiRequest, NextApiResponse } from 'next';
-import { authOptions } from '../auth/[...nextauth]';
-import { PrismaClient } from '@prisma/client';
+import { cleanName, effectiveOwnerId, personSelect, withUser } from '../../../lib/api';
+import { prisma } from '../../../lib/prisma';
+import type { ListSummary } from '../../../lib/types';
 
-const prisma = new PrismaClient();
-
-export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-  const session = await getServerSession(req, res, authOptions);
-  if (!session?.user?.id) return res.status(401).json({ error: 'Unauthorized' });
-
-  if (req.method === 'GET') {
-    // Получить все списки пользователя
+export default withUser({
+  async GET(req, res, me) {
     const lists = await prisma.list.findMany({
-      where: {
-        users: {
-          some: { userId: session.user.id },
-        },
+      where: { users: { some: { userId: me.id } } },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        users: { orderBy: { joinedAt: 'asc' }, include: { user: { select: personSelect } } },
+        products: { where: { checked: false }, orderBy: { createdAt: 'asc' }, take: 4, select: { name: true } },
       },
-      include: { users: true },
     });
-    return res.json(lists);
-  }
+    const counts = await prisma.product.groupBy({
+      by: ['listId', 'checked'],
+      where: { listId: { in: lists.map(l => l.id) } },
+      _count: { _all: true },
+    });
+    const count = (listId: string, checked: boolean) =>
+      counts.find(c => c.listId === listId && c.checked === checked)?._count._all ?? 0;
 
-  if (req.method === 'POST') {
-    // Создать новый список
-    const { name } = req.body;
-    if (!name) return res.status(400).json({ error: 'Name required' });
+    const result: ListSummary[] = lists.map(list => {
+      const members = Array.from(new Map(list.users.map(u => [u.userId, u.user])).values());
+      const bought = count(list.id, true);
+      return {
+        id: list.id,
+        name: list.name,
+        isOwner: effectiveOwnerId(list.ownerId, members.map(m => m.id)) === me.id,
+        total: bought + count(list.id, false),
+        bought,
+        preview: list.products.map(p => p.name),
+        members,
+      };
+    });
+    res.json(result);
+  },
+
+  async POST(req, res, me) {
     const list = await prisma.list.create({
-      data: {
-        name,
-        ownerId: session.user.id,
-        users: {
-          create: { userId: session.user.id },
-        },
-      },
+      data: { name: cleanName(req.body?.name, 60), ownerId: me.id, users: { create: { userId: me.id } } },
     });
-    return res.status(201).json(list);
-  }
-
-  res.setHeader('Allow', ['GET', 'POST']);
-  res.status(405).end(`Method ${req.method} Not Allowed`);
-} 
+    res.status(201).json({ id: list.id, name: list.name });
+  },
+});

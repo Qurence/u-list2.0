@@ -1,57 +1,82 @@
-import { getServerSession } from 'next-auth/next';
-import type { NextApiRequest, NextApiResponse } from 'next';
-import { authOptions } from '../../auth/[...nextauth]';
-import { PrismaClient } from '@prisma/client';
-import Ably from "ably";
+import type { NextApiRequest } from 'next';
+import type { Prisma } from '@prisma/client';
+import { ApiError, cleanName, cleanQuantity, requireList, withUser } from '../../../../lib/api';
+import { prisma } from '../../../../lib/prisma';
+import { notifyProductsAdded } from '../../../../lib/push';
+import { listChannel, publish } from '../../../../lib/realtime';
 
-if (!process.env.ABLY_API) {
-  throw new Error("ABLY_API env variable is not set");
-}
-const ably = new Ably.Rest(process.env.ABLY_API);
+const ID = /^[a-z0-9-]{20,40}$/i;
 
-const prisma = new PrismaClient();
+// По origin вкладка узнаёт собственное событие и не применяет его второй раз
+const origin = (req: NextApiRequest) => String(req.headers['x-origin'] ?? '');
 
-export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-  const session = await getServerSession(req, res, authOptions);
-  if (!session?.user?.id) return res.status(401).json({ error: 'Unauthorized' });
+export default withUser({
+  // Добавить продукты. restore: true — отмена удаления, о ней не уведомляем.
+  async POST(req, res, me) {
+    const list = await requireList(req.query.id, me.id);
+    const items: any[] = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!items.length || items.length > 200) throw new ApiError(400, 'Нет продуктов для добавления');
 
-  const { id } = req.query;
-  if (typeof id !== 'string') return res.status(400).json({ error: 'Invalid list id' });
-
-  if (req.method === 'GET') {
-    const products = await prisma.product.findMany({ where: { listId: id } });
-    return res.json(products);
-  }
-
-  if (req.method === 'POST') {
-    const { name, quantity } = req.body;
-    if (!name) return res.status(400).json({ error: 'Name required' });
-    const product = await prisma.product.create({
-      data: { name, quantity: quantity || 1, listId: id },
+    const now = Date.now();
+    const data = items.map((item, i) => {
+      if (!ID.test(item?.id)) throw new ApiError(400, 'Неверный продукт');
+      const created = item.createdAt ? new Date(item.createdAt) : null;
+      return {
+        id: String(item.id),
+        listId: list.id,
+        name: cleanName(item.name),
+        quantity: cleanQuantity(item.quantity ?? 1),
+        checked: item.checked === true,
+        createdAt: created && created.getTime() <= now ? created : new Date(now + i),
+      };
     });
-    await ably.channels.get(`list-${id}`).publish("product-add", product);
-    return res.status(201).json(product);
-  }
-
-  if (req.method === 'PATCH') {
-    const { productId, name, quantity, checked } = req.body;
-    if (!productId) return res.status(400).json({ error: 'Product id required' });
-    const product = await prisma.product.update({
-      where: { id: productId },
-      data: { name, quantity, checked },
+    // Повтор запроса с теми же id не создаёт дублей
+    await prisma.product.createMany({ data, skipDuplicates: true });
+    const products = await prisma.product.findMany({
+      where: { listId: list.id, id: { in: data.map(d => d.id) } },
+      orderBy: { createdAt: 'asc' },
     });
-    await ably.channels.get(`list-${id}`).publish("product-edit", product);
-    return res.json(product);
-  }
+    await Promise.all([
+      publish(listChannel(list.id), 'products-upsert', { origin: origin(req), products }),
+      req.body.restore === true ? null : notifyProductsAdded(list, me, products.map(p => p.name)),
+    ]);
+    res.status(201).json(products);
+  },
 
-  if (req.method === 'DELETE') {
-    const { productId } = req.body;
-    if (!productId) return res.status(400).json({ error: 'Product id required' });
-    await prisma.product.delete({ where: { id: productId } });
-    await ably.channels.get(`list-${id}`).publish("product-delete", { productId });
-    return res.status(204).end();
-  }
+  // Изменить один продукт или, с { uncheckAll: true }, снять все отметки
+  async PATCH(req, res, me) {
+    const list = await requireList(req.query.id, me.id);
+    const { productId, name, quantity, checked, uncheckAll } = req.body ?? {};
 
-  res.setHeader('Allow', ['GET', 'POST', 'PATCH', 'DELETE']);
-  res.status(405).end(`Method ${req.method} Not Allowed`);
-} 
+    let where: Prisma.ProductWhereInput;
+    const data: Prisma.ProductUpdateManyMutationInput = {};
+    if (uncheckAll === true) {
+      where = { listId: list.id, checked: true };
+      data.checked = false;
+    } else {
+      if (typeof productId !== 'string') throw new ApiError(400, 'Не указан продукт');
+      where = { listId: list.id, id: productId };
+      if (name !== undefined) data.name = cleanName(name);
+      if (quantity !== undefined) data.quantity = cleanQuantity(quantity);
+      if (checked !== undefined) data.checked = checked === true;
+    }
+
+    const ids = (await prisma.product.findMany({ where, select: { id: true } })).map(p => p.id);
+    if (!ids.length && !uncheckAll) throw new ApiError(404, 'Этот продукт уже удалили');
+    await prisma.product.updateMany({ where: { listId: list.id, id: { in: ids } }, data });
+    const products = await prisma.product.findMany({ where: { listId: list.id, id: { in: ids } } });
+    await publish(listChannel(list.id), 'products-upsert', { origin: origin(req), products });
+    res.json(products);
+  },
+
+  async DELETE(req, res, me) {
+    const list = await requireList(req.query.id, me.id);
+    const ids: unknown = req.body?.ids;
+    if (!Array.isArray(ids) || !ids.length || !ids.every(id => typeof id === 'string')) {
+      throw new ApiError(400, 'Не указаны продукты');
+    }
+    await prisma.product.deleteMany({ where: { listId: list.id, id: { in: ids } } });
+    await publish(listChannel(list.id), 'products-remove', { origin: origin(req), ids });
+    res.status(204).end();
+  },
+});

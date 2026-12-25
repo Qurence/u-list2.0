@@ -1,214 +1,227 @@
-import { useSession } from 'next-auth/react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import Head from 'next/head';
 import Link from 'next/link';
-import { useEffect, useState } from 'react';
-import toast from 'react-hot-toast';
-import { ClipboardDocumentListIcon } from '@heroicons/react/24/outline';
 import { useRouter } from 'next/router';
+import { PlusIcon, XMarkIcon } from '@heroicons/react/24/outline';
+import { InstallSteps, Settings } from '../../components/Settings';
+import { Avatar, Avatars, Sheet } from '../../components/ui';
+import { useLists } from '../../hooks/useLists';
+import { usePush } from '../../hooks/usePush';
+import { useUser } from '../../hooks/useUser';
+import { api, hueOf, isIOS, isStandalone, messageOf, store } from '../../lib/client';
+import type { ListSummary } from '../../lib/types';
 
-interface List {
-  id: string;
-  name: string;
+const IDEAS = ['Продукты', 'Аптека', 'Для дома', 'Подарки'];
+
+function ListCard({ list }: { list: ListSummary }) {
+  const left = list.total - list.bought;
+  const more = left - list.preview.length;
+  const status = !list.total ? 'Пока пусто' : left ? `Осталось ${left} из ${list.total}` : 'Всё куплено';
+  return (
+    <Link
+      href={`/lists/${list.id}`}
+      className={`${hueOf(list.id)} relative flex h-full overflow-hidden rounded-card bg-hue p-5 text-hue-ink transition active:scale-[0.98]`}
+    >
+      <span
+        aria-hidden
+        className="absolute inset-y-0 left-0 bg-hue-deep transition-[width] duration-500"
+        style={{ width: list.total ? `${(list.bought / list.total) * 100}%` : 0 }}
+      />
+      <span className="relative flex min-w-0 flex-1 flex-col">
+        <span className="block text-[22px] font-bold leading-tight [overflow-wrap:anywhere]">{list.name}</span>
+        {left > 0 && (
+          <span className="mt-1 line-clamp-1 text-[16px]">
+            {list.preview.join(', ')}
+            {more > 0 && ` и ещё ${more}`}
+          </span>
+        )}
+        <span className="mt-auto flex min-h-[48px] items-center pt-4 justify-between gap-3">
+          <span className="text-[16px] font-semibold tabular-nums">{status}</span>
+          {list.members.length > 1 && <Avatars people={list.members} />}
+        </span>
+      </span>
+    </Link>
+  );
 }
-interface ListProductStats {
-  total: number;
-  bought: number;
+
+function Tip({ id, title, children }: { id: string; title: string; children: ReactNode }) {
+  const [hidden, setHidden] = useState(true);
+  useEffect(() => setHidden(!!store.get(`tip:${id}`)), [id]);
+  if (hidden) return null;
+  return (
+    <section className="hue-mint rise mb-4 rounded-card bg-card p-5">
+      <div className="mb-4 flex items-start justify-between gap-3">
+        <h2 className="pt-2 text-[18px] font-bold leading-snug">{title}</h2>
+        <button
+          type="button"
+          className="btn-icon -mr-2 text-soft"
+          aria-label="Скрыть подсказку"
+          onClick={() => {
+            store.set(`tip:${id}`, true);
+            setHidden(true);
+          }}
+        >
+          <XMarkIcon className="h-5 w-5" strokeWidth={2} />
+        </button>
+      </div>
+      {children}
+    </section>
+  );
+}
+
+function NewList({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const router = useRouter();
+  const [name, setName] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setName('');
+      setError('');
+    }
+  }, [open]);
+
+  const create = async (value: string) => {
+    if (!value.trim() || busy) return;
+    setBusy(true);
+    setError('');
+    try {
+      const list = await api<{ id: string }>('/api/lists', 'POST', { name: value });
+      await router.push(`/lists/${list.id}`);
+    } catch (e) {
+      setError(messageOf(e));
+    }
+    setBusy(false);
+  };
+
+  return (
+    <Sheet open={open} onClose={onClose} title="Новый список">
+      <form
+        className="hue-mint"
+        onSubmit={(e: FormEvent) => {
+          e.preventDefault();
+          create(name);
+        }}
+      >
+        <input
+          data-autofocus
+          className="field"
+          value={name}
+          maxLength={60}
+          onChange={e => setName(e.target.value)}
+          placeholder="Например, На выходные"
+          aria-label="Название списка"
+          enterKeyHint="done"
+        />
+        <div className="mt-3 flex flex-wrap gap-2">
+          {IDEAS.map(idea => (
+            <button
+              key={idea}
+              type="button"
+              disabled={busy}
+              className="min-h-[44px] rounded-full bg-hue px-4 text-[16px] font-medium text-hue-ink active:scale-95"
+              onClick={() => create(idea)}
+            >
+              {idea}
+            </button>
+          ))}
+        </div>
+        {error && <p role="alert" className="mt-3 text-[15px] text-danger">{error}</p>}
+        <button className="btn-main mt-5 w-full" disabled={busy || !name.trim()}>Создать</button>
+      </form>
+    </Sheet>
+  );
 }
 
 export default function ListsPage() {
-  const { data: session } = useSession();
-  const [lists, setLists] = useState<List[]>([]);
-  const [newListName, setNewListName] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [fetching, setFetching] = useState(true);
-  const router = useRouter();
-  const [productStats, setProductStats] = useState<Record<string, ListProductStats>>({});
-  // --- добавлено для анимации стека ---
-  const skeletonCount = 5;
-  const [stackOrder, setStackOrder] = useState<number[]>(Array.from({ length: skeletonCount }, (_, i) => i));
-  useEffect(() => {
-    if (!fetching) return;
-    const interval = setInterval(() => {
-      setStackOrder(prev => {
-        const next = [...prev];
-        const last = next.pop();
-        if (last !== undefined) next.unshift(last);
-        return next;
-      });
-    }, 900); // скорость медленнее
-    return () => clearInterval(interval);
-  }, [fetching]);
-  // --- конец добавленного ---
+  const user = useUser();
+  const { lists, error, reload } = useLists(user?.id);
+  const push = usePush(user?.id);
+  const [creating, setCreating] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [installable, setInstallable] = useState(false);
 
-  // Загрузка списков пользователя
-  const fetchLists = async () => {
-    setFetching(true);
-    const res = await fetch('/api/lists');
-    if (res.ok) {
-      const data = await res.json();
-      setLists(data);
-      // После загрузки списков — загрузить статистику продуктов
-      fetchAllProductStats(data);
-    }
-    setFetching(false);
-  };
-
-  // Загрузка статистики продуктов для всех списков
-  const fetchAllProductStats = async (lists: List[]) => {
-    const stats: Record<string, ListProductStats> = {};
-    await Promise.all(lists.map(async (list) => {
-      const res = await fetch(`/api/lists/${list.id}/products`);
-      if (res.ok) {
-        const products = await res.json();
-        const total = products.length;
-        const bought = products.filter((p: any) => p.checked).length;
-        stats[list.id] = { total, bought };
-      } else {
-        stats[list.id] = { total: 0, bought: 0 };
-      }
-    }));
-    setProductStats(stats);
-  };
-
-  useEffect(() => {
-    if (session) fetchLists();
-  }, [session]);
-
-  // Создание нового списка
-  const handleCreateList = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newListName.trim()) return;
-    setLoading(true);
-    const res = await fetch('/api/lists', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newListName }),
-    });
-    if (res.ok) {
-      setNewListName('');
-      fetchLists();
-      toast.success('Список создан!');
-    }
-    setLoading(false);
-  };
-
-  // Удаление списка
-  const handleDeleteList = async (listId: string) => {
-    if (!confirm('Удалить этот список?')) return;
-    const res = await fetch(`/api/lists/${listId}`, {
-      method: 'DELETE',
-    });
-    if (res.ok) {
-      setLists(prev => prev.filter(l => l.id !== listId));
-      toast.success('Список удалён!');
-    } else {
-      toast.error('Ошибка при удалении списка');
-    }
-  };
-
-  if (session === undefined) {
-    return null;
-  }
-  if (!session) {
-    return <div className="p-8">Требуется вход...</div>;
-  }
-
-  // Скелетон-стек для мгновенного отображения загрузки
-  if (fetching) {
-    return (
-      <div className="max-w-2xl mx-auto p-8">
-        <div className="flex items-center mb-4">
-          <button
-            className="px-4 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm mr-4"
-            onClick={() => router.push('/')}
-          >
-            Назад
-          </button>
-          <h2 className="text-2xl font-bold">Мои списки</h2>
-        </div>
-        <form className="flex md:flex-row flex-col gap-2 mb-4">
-          <input
-            className="border rounded-[18px] px-2 py-1 flex-1"
-            placeholder="Название списка"
-            disabled
-            value=""
-          />
-          <button
-            className="px-6 py-2 bg-blue-600 text-white rounded-full shadow font-semibold text-sm md:text-base hover:bg-blue-700 transition opacity-60"
-            disabled
-          >
-            + Создать список
-          </button>
-        </form>
-        <div className="relative mb-6 h-48 flex items-end">
-          {stackOrder.map((i, idx) => (
-            <div
-              key={i}
-              className={`absolute left-0 right-0 mx-auto bg-white rounded-lg shadow border border-gray-100 animate-pulse flex items-center gap-3 px-4 py-3 transition-all duration-500`}
-              style={{
-                bottom: `${idx * 8}px`,
-                zIndex: 10 - idx,
-                width: `calc(100% - ${idx * 6}px)`,
-                opacity: 1 - idx * 0.08
-              }}
-            >
-              <div className="h-6 w-6 bg-gray-200 rounded-full" />
-              <div className="flex-1 h-4 bg-gray-200 rounded" />
-              <div className="h-5 w-5 bg-gray-200 rounded-full" />
-              <div className="h-5 w-5 bg-gray-200 rounded-full" />
-            </div>
-          ))}
-        </div>
-      </div>
-    );
-  }
+  useEffect(() => setInstallable(isIOS() && !isStandalone()), []);
 
   return (
-    <div className="max-w-2xl mx-auto p-8">
-      <div className="flex items-center mb-4">
+    <>
+      <Head>
+        <title>Мои списки · U-List</title>
+      </Head>
+      <main className="mx-auto max-w-[960px] px-4 pb-[calc(var(--safe-b)+96px)] pt-[calc(env(safe-area-inset-top)+12px)]">
+        <header className="mb-5 flex min-h-[56px] items-center justify-between px-1">
+          <h1 className="text-[32px] font-extrabold tracking-[-0.02em]">Мои списки</h1>
+          {user && (
+            <button type="button" className="btn-icon" onClick={() => setSettings(true)} aria-label="Настройки">
+              <Avatar person={{ id: user.id, name: user.name ?? null, email: user.email ?? null, image: user.image ?? null }} size={40} />
+            </button>
+          )}
+        </header>
+
+        {installable && (
+          <Tip id="install" title="Поставьте U-List на экран «Домой»">
+            <InstallSteps />
+          </Tip>
+        )}
+        {push.status === 'off' && !installable && (
+          <Tip id="push" title="Узнавайте, когда вас добавят в список">
+            <button type="button" className="btn-main w-full sm:w-auto" disabled={push.busy} onClick={push.enable}>
+              Включить уведомления
+            </button>
+            {push.error && <p role="alert" className="mt-3 text-[15px] text-danger">{push.error}</p>}
+          </Tip>
+        )}
+
+        {error && (
+          <p role="status" className="mb-4 rounded-[20px] bg-well px-5 py-3 text-[16px]">
+            {error}{lists ? ' Показаны последние сохранённые списки.' : ''}{' '}
+            <button type="button" className="min-h-[32px] font-semibold underline underline-offset-4" onClick={reload}>Повторить</button>
+          </p>
+        )}
+
+        {!lists && !error && (
+          <div className="grid gap-3 md:grid-cols-2" aria-label="Загрузка">
+            {[0, 1, 2].map(i => <div key={i} className="bone h-[142px] !rounded-card" />)}
+          </div>
+        )}
+
+        {lists?.length === 0 && (
+          <div className="px-6 py-16 text-center">
+            <h2 className="mb-2 text-[24px] font-bold">Начните с первого списка</h2>
+            <p className="mx-auto max-w-[30ch] text-[17px] leading-relaxed text-soft">
+              Создайте его и позовите тех, с кем вместе ходите за покупками.
+            </p>
+          </div>
+        )}
+
+        {!!lists?.length && (
+          <ul className="grid gap-3 md:grid-cols-2">
+            {lists.map(list => <li key={list.id}><ListCard list={list} /></li>)}
+          </ul>
+        )}
+      </main>
+
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 bg-gradient-to-t from-page from-60% to-transparent px-4 pb-[var(--safe-b)] pt-8">
         <button
-          className="px-4 py-1 bg-gray-200 rounded hover:bg-gray-300 text-sm mr-4"
-          onClick={() => router.push('/')}
+          type="button"
+          className="btn pointer-events-auto mx-auto flex w-full max-w-[420px] bg-brand text-on-brand"
+          onClick={() => setCreating(true)}
         >
-          Назад
+          <PlusIcon className="h-6 w-6" strokeWidth={2.4} />
+          Новый список
         </button>
-        <h2 className="text-2xl font-bold">Мои списки</h2>
       </div>
-      <form onSubmit={handleCreateList} className="flex md:flex-row flex-col gap-2 mb-4">
-        <input
-          className="border rounded-[18px] px-2 py-1 flex-1"
-          value={newListName || ""}
-          onChange={e => setNewListName(e.target.value)}
-          placeholder="Название списка"
+
+      <NewList open={creating} onClose={() => setCreating(false)} />
+      {user && (
+        <Settings
+          open={settings}
+          onClose={() => setSettings(false)}
+          push={push}
+          user={{ id: user.id, name: user.name ?? null, email: user.email ?? null, image: user.image ?? null }}
         />
-        <button
-          className="px-6 py-2 bg-blue-600 text-white rounded-full shadow font-semibold text-sm md:text-base hover:bg-blue-700 transition"
-          disabled={loading}
-        >
-          + Создать список
-        </button>
-      </form>
-      {lists.length === 0 ? (
-        <div className="bg-white p-4 rounded shadow mb-4">Нет списков. Создайте новый!</div>
-      ) : (
-        <ul className="mb-6 flex flex-col gap-3">
-          {lists.map(list => (
-            <li key={list.id} className="flex items-center gap-2 bg-white rounded-lg shadow border border-gray-100 hover:shadow-lg transition group">
-              <Link href={`/lists/${list.id}`} className="flex items-center gap-3 flex-1 px-4 py-3 no-underline hover:bg-blue-50 rounded-l-lg transition">
-                <ClipboardDocumentListIcon className="h-6 w-6 text-blue-500 group-hover:text-blue-700 transition" />
-                <span className="font-medium text-gray-800 group-hover:text-blue-700 transition">{list.name}</span>
-                <span className="ml-2 text-xs text-gray-500">({productStats[list.id]?.bought ?? 0}/{productStats[list.id]?.total ?? 0})</span>
-              </Link>
-              <button
-                onClick={() => handleDeleteList(list.id)}
-                className="text-red-500 px-2 py-1 rounded hover:bg-red-100 mr-2"
-                title="Удалить список"
-              >
-                Удалить
-              </button>
-            </li>
-          ))}
-        </ul>
       )}
-    </div>
+    </>
   );
-} 
+}

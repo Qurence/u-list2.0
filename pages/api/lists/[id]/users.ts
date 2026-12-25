@@ -1,50 +1,48 @@
-import { getServerSession } from 'next-auth/next';
-import type { NextApiRequest, NextApiResponse } from 'next';
-import { authOptions } from '../../auth/[...nextauth]';
-import { PrismaClient } from '@prisma/client';
+import { ApiError, requireList, withUser } from '../../../../lib/api';
+import { prisma } from '../../../../lib/prisma';
+import { notifyInvited } from '../../../../lib/push';
+import { listChannel, publish, userChannel } from '../../../../lib/realtime';
 
-const prisma = new PrismaClient();
+export default withUser({
+  // Добавить человека по почте. Если он ещё не заходил в приложение, нужна ссылка-приглашение.
+  async POST(req, res, me) {
+    const list = await requireList(req.query.id, me.id);
+    const email = typeof req.body?.email === 'string' ? req.body.email.trim() : '';
+    if (!email) throw new ApiError(400, 'Введите почту');
+    const user = await prisma.user.findFirst({ where: { email: { equals: email, mode: 'insensitive' } } });
+    if (!user) throw new ApiError(404, 'Этот человек ещё не заходил в U-List. Отправьте ему ссылку.');
+    if (list.members.some(m => m.id === user.id)) throw new ApiError(409, 'Этот человек уже в списке');
 
-export default async function handler(req: NextApiRequest, res: NextApiResponse) {
-  const session = await getServerSession(req, res, authOptions);
-  if (!session?.user?.id) return res.status(401).json({ error: 'Unauthorized' });
+    await prisma.listUser.create({ data: { listId: list.id, userId: user.id } });
+    await Promise.all([
+      publish(listChannel(list.id), 'list-changed', {}),
+      publish(userChannel(user.id), 'lists-changed', {}),
+      notifyInvited(list, me, user.id),
+    ]);
+    res.status(201).json({ name: user.name || user.email });
+  },
 
-  const { id } = req.query;
-  if (typeof id !== 'string') return res.status(400).json({ error: 'Invalid list id' });
+  // Убрать участника (владелец) или выйти самому
+  async DELETE(req, res, me) {
+    const list = await requireList(req.query.id, me.id);
+    const userId = req.body?.userId;
+    if (!list.members.some(m => m.id === userId)) throw new ApiError(404, 'Этого человека уже нет в списке');
+    if (userId !== me.id && !list.isOwner) throw new ApiError(403, 'Убирать участников может только владелец');
 
-  if (req.method === 'GET') {
-    const users = await prisma.listUser.findMany({
-      where: { listId: id },
-      include: { user: true },
-    });
-    return res.json(users);
-  }
+    const rest = list.members.filter(m => m.id !== userId);
+    if (!rest.length) throw new ApiError(409, 'Вы единственный участник. Список можно только удалить.');
 
-  if (req.method === 'POST') {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ error: 'Email required' });
-    const user = await prisma.user.findUnique({ where: { email } });
-    if (!user) return res.status(404).json({ error: 'User not found' });
-    // Проверка на дублирование
-    const exists = await prisma.listUser.findFirst({ where: { listId: id, userId: user.id } });
-    if (exists) return res.status(409).json({ error: 'User already in list' });
-    const listUser = await prisma.listUser.create({ data: { listId: id, userId: user.id } });
-    return res.status(201).json(listUser);
-  }
-
-  if (req.method === 'DELETE') {
-    const { userId } = req.body;
-    if (!userId) return res.status(400).json({ error: 'User id required' });
-    await prisma.listUser.deleteMany({ where: { listId: id, userId } });
-    return res.status(204).end();
-  }
-
-  if (req.method === 'PATCH') {
-    // Пользователь выходит сам
-    await prisma.listUser.deleteMany({ where: { listId: id, userId: session.user.id } });
-    return res.status(204).end();
-  }
-
-  res.setHeader('Allow', ['GET', 'POST', 'DELETE', 'PATCH']);
-  res.status(405).end(`Method ${req.method} Not Allowed`);
-} 
+    await prisma.$transaction([
+      prisma.listUser.deleteMany({ where: { listId: list.id, userId } }),
+      // Владелец вышел: список переходит к тому, кто в нём дольше всех
+      ...(userId === list.ownerId
+        ? [prisma.list.update({ where: { id: list.id }, data: { ownerId: rest[0].id } })]
+        : []),
+    ]);
+    await Promise.all([
+      publish(listChannel(list.id), 'list-changed', {}),
+      publish(userChannel(userId), 'lists-changed', {}),
+    ]);
+    res.status(204).end();
+  },
+});

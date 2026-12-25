@@ -1,3 +1,182 @@
 @tailwind base;
 @tailwind components;
-@tailwind utilities; 
+@tailwind utilities;
+
+:root {
+  color-scheme: light dark;
+  --page: #f1f5f2;
+  --card: #ffffff;
+  --well: #edf2ee;
+  --ink: #1c2822;
+  --soft: #5b6961;
+  --line: #e3eae5;
+  --brand: #1f7a55;
+  --on-brand: #ffffff;
+  --danger: #b3363f;
+  /* Высота клавиатуры iPhone, см. components/Keyboard */
+  --kb: 0px;
+  --safe-b: max(env(safe-area-inset-bottom), 12px);
+}
+
+/* Пока id списка неизвестен */
+.hue-none { --hue: var(--page); --hue-deep: var(--line); --hue-ink: var(--ink); --hue-solid: var(--brand); --hue-on: var(--on-brand); }
+
+.hue-mint   { --hue: #dcf3e6; --hue-deep: #b9e6cc; --hue-ink: #134a34; --hue-solid: #1f7a55; --hue-on: #fff; }
+.hue-peach  { --hue: #ffe8da; --hue-deep: #ffcfb3; --hue-ink: #6e2f12; --hue-solid: #b84e1a; --hue-on: #fff; }
+.hue-sky    { --hue: #ddedfd; --hue-deep: #b8d9f9; --hue-ink: #17436e; --hue-solid: #2468a8; --hue-on: #fff; }
+.hue-lilac  { --hue: #ebe6fd; --hue-deep: #d2c7fb; --hue-ink: #402e7a; --hue-solid: #6650bd; --hue-on: #fff; }
+.hue-butter { --hue: #fcf0c8; --hue-deep: #f7dc86; --hue-ink: #584006; --hue-solid: #85630a; --hue-on: #fff; }
+.hue-rose   { --hue: #fde4ea; --hue-deep: #fac3d1; --hue-ink: #712340; --hue-solid: #b63a64; --hue-on: #fff; }
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #111613;
+    --card: #1a211d;
+    --well: #252e29;
+    --ink: #e8efea;
+    --soft: #9daba2;
+    --line: #29332d;
+    --brand: #74cfa2;
+    --on-brand: #0c2117;
+    --danger: #ff9a9f;
+  }
+  .hue-mint   { --hue: #1a2f25; --hue-deep: #24493a; --hue-ink: #c3ecd6; --hue-solid: #74cfa2; --hue-on: #0c2117; }
+  .hue-peach  { --hue: #38261c; --hue-deep: #573724; --hue-ink: #ffd9c2; --hue-solid: #f6a473; --hue-on: #2c1205; }
+  .hue-sky    { --hue: #1b2b3b; --hue-deep: #26435f; --hue-ink: #cbe3fb; --hue-solid: #86bdf0; --hue-on: #08203a; }
+  .hue-lilac  { --hue: #2a2541; --hue-deep: #40376a; --hue-ink: #ded6fd; --hue-solid: #b3a2f5; --hue-on: #1a1040; }
+  .hue-butter { --hue: #332b15; --hue-deep: #51431b; --hue-ink: #f8e5a6; --hue-solid: #e3bf55; --hue-on: #2a1f02; }
+  .hue-rose   { --hue: #3a222a; --hue-deep: #5b3040; --hue-ink: #fdd0dc; --hue-solid: #f294b0; --hue-on: #380a1b; }
+}
+
+@layer base {
+  html {
+    background: var(--page);
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html:has(dialog[open]) {
+    overflow: hidden;
+  }
+  body {
+    @apply font-sans text-ink antialiased;
+    overscroll-behavior-y: none;
+  }
+  button,
+  a,
+  label {
+    touch-action: manipulation;
+  }
+  button {
+    @apply select-none;
+  }
+  :focus-visible {
+    outline: 3px solid var(--hue-solid, var(--brand));
+    outline-offset: 2px;
+  }
+  dialog:focus-visible {
+    outline: none;
+  }
+}
+
+@layer components {
+  .btn {
+    @apply inline-flex min-h-[52px] items-center justify-center gap-2 rounded-full px-6 text-[17px] font-semibold transition active:scale-[0.97] disabled:opacity-50;
+  }
+  .btn-main {
+    @apply btn bg-hue-solid text-hue-on;
+  }
+  .btn-soft {
+    @apply btn bg-well text-ink;
+  }
+  .btn-danger {
+    @apply btn text-danger;
+    background: color-mix(in srgb, var(--danger) 12%, transparent);
+  }
+  .btn-icon {
+    @apply grid h-11 w-11 shrink-0 place-items-center rounded-full transition active:scale-90;
+  }
+  /* 16px и больше: на меньшем шрифте iPhone приближает страницу при вводе */
+  .field {
+    @apply min-h-[52px] w-full rounded-[20px] border-0 bg-well px-5 text-[17px] text-ink outline-none transition placeholder:text-soft focus:ring-[3px] focus:ring-hue-deep;
+  }
+
+  .sheet {
+    @apply m-0 mx-auto w-full max-w-[520px] rounded-t-[32px] bg-card p-0 text-ink;
+    position: fixed;
+    inset: auto 0 var(--kb) 0;
+    max-height: calc(100dvh - var(--kb) - 24px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    animation: sheet 0.32s cubic-bezier(0.2, 0.9, 0.3, 1);
+  }
+  .sheet::backdrop {
+    background: rgb(14 24 18 / 0.42);
+    animation: fade 0.2s;
+  }
+  @media (min-width: 640px) {
+    .sheet {
+      @apply rounded-[32px];
+      inset: 0;
+      margin: auto;
+      height: fit-content;
+    }
+  }
+
+  .check svg {
+    stroke-dasharray: 24;
+    stroke-dashoffset: 24;
+    opacity: 0;
+    transition: stroke-dashoffset 0.22s ease-out;
+  }
+  .check[data-on='true'] svg {
+    opacity: 1;
+    stroke-dashoffset: 0;
+  }
+  .check[data-on='true'] {
+    animation: pop 0.28s ease-out;
+  }
+
+  .ring-empty {
+    border-color: color-mix(in srgb, var(--hue-solid) 65%, var(--card));
+  }
+
+  .rise {
+    animation: rise 0.28s cubic-bezier(0.2, 0.9, 0.3, 1);
+  }
+  .bone {
+    @apply animate-pulse rounded-full bg-line;
+  }
+}
+
+@keyframes sheet {
+  from {
+    transform: translateY(40px);
+    opacity: 0;
+  }
+}
+@keyframes fade {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes rise {
+  from {
+    transform: translateY(10px);
+    opacity: 0;
+  }
+}
+@keyframes pop {
+  50% {
+    transform: scale(1.15);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

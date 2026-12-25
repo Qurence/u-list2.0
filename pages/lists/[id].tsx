@@ -1,386 +1,285 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import Head from 'next/head';
 import { useRouter } from 'next/router';
-import { useSession } from 'next-auth/react';
-import { useEffect, useState, useCallback } from 'react';
-import { getSocket } from '../../lib/socketClient';
-import toast from 'react-hot-toast';
-import { ShoppingCartIcon, PencilSquareIcon, TrashIcon, UserGroupIcon, CheckCircleIcon } from '@heroicons/react/24/outline';
-import * as Ably from "ably";
+import { ArrowPathIcon, ChevronLeftIcon, EllipsisHorizontalIcon, PlusIcon } from '@heroicons/react/24/outline';
+import { ListMenu } from '../../components/ListMenu';
+import { Members } from '../../components/Members';
+import { ProductEditor } from '../../components/ProductEditor';
+import { Avatars, CheckCircle, showError, showUndo } from '../../components/ui';
+import { useList } from '../../hooks/useList';
+import { useUser } from '../../hooks/useUser';
+import { hueOf } from '../../lib/client';
+import type { Product } from '../../lib/types';
 
-interface Product {
-  id: string;
-  name: string;
-  quantity: number;
-  checked: boolean;
-  createdAt?: string;
+/** «Молоко x2» → два молока */
+function parseProduct(text: string) {
+  const name = text.trim().replace(/\s+/g, ' ');
+  const match = name.match(/^(.+?)\s*[xх×*]\s*(\d{1,3})$/i);
+  const quantity = match ? Number(match[2]) : 1;
+  return match && quantity > 0 && /\s[xх×*]|[×*]/i.test(name) ? { name: match[1].trim(), quantity } : { name, quantity: 1 };
 }
 
-interface ListUser {
-  id: string;
-  user: { id: string; name?: string | null; email?: string | null; image?: string | null };
-  userId: string;
+function Row({ product, onToggle, onEdit }: { product: Product; onToggle: () => void; onEdit: () => void }) {
+  return (
+    <li id={`p-${product.id}`} className="flex items-center rounded-[20px]">
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={product.checked}
+        onClick={onToggle}
+        className="flex min-h-[56px] min-w-0 flex-1 items-center gap-4 py-2 pl-3 text-left text-[18px] leading-snug"
+      >
+        <CheckCircle on={product.checked} />
+        <span className={`min-w-0 [overflow-wrap:anywhere] ${product.checked ? 'text-soft line-through' : ''}`}>{product.name}</span>
+        {product.quantity > 1 && (
+          <span className="ml-auto shrink-0 rounded-full bg-hue px-3 py-1 text-[15px] font-semibold tabular-nums text-hue-ink">
+            {product.quantity} шт
+          </span>
+        )}
+      </button>
+      <button type="button" className="btn-icon text-soft" onClick={onEdit} aria-label={`Изменить: ${product.name}`}>
+        <EllipsisHorizontalIcon className="h-6 w-6" strokeWidth={2} />
+      </button>
+    </li>
+  );
 }
 
-interface ListInfo {
-  id: string;
-  name: string;
-}
-
-export default function ListDetailPage() {
+export default function ListPage() {
   const router = useRouter();
-  const { id: listId } = router.query;
-  const { data: session } = useSession();
-  const [products, setProducts] = useState<Product[]>([]);
-  const [users, setUsers] = useState<ListUser[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [newProduct, setNewProduct] = useState('');
-  const [newUserEmail, setNewUserEmail] = useState('');
-  const [editProductId, setEditProductId] = useState<string | null>(null);
-  const [editProductName, setEditProductName] = useState('');
-  const [editProductQty, setEditProductQty] = useState(1);
-  const [listInfo, setListInfo] = useState<ListInfo | null>(null);
-  const [showUsersModal, setShowUsersModal] = useState(false);
+  const user = useUser();
+  const listId = typeof router.query.id === 'string' ? router.query.id : undefined;
+  const { list, error, gone, waiting, reload, add, edit, uncheckAll, remove, restore } = useList(user?.id, listId, showError);
 
-  // Только для начальной загрузки
-  const fetchData = useCallback(async () => {
-    if (!listId) return;
-    setLoading(true);
-    const [productsRes, usersRes, listRes] = await Promise.all([
-      fetch(`/api/lists/${listId}/products`).then(r => r.json()),
-      fetch(`/api/lists/${listId}/users`).then(r => r.json()),
-      fetch(`/api/lists/${listId}`).then(r => r.json()),
-    ]);
-    setProducts(productsRes);
-    setUsers(usersRes);
-    setListInfo({ id: listRes.id, name: listRes.name });
-    setLoading(false);
-  }, [listId]);
+  const [text, setText] = useState('');
+  const [sheet, setSheet] = useState<'menu' | 'members' | null>(null);
+  const [editing, setEditing] = useState<Product | null>(null);
+  // Отмеченный продукт ненадолго остаётся на месте, чтобы было видно, что нажалось
+  const [held, setHeld] = useState<Record<string, boolean>>({});
+  const input = useRef<HTMLInputElement>(null);
+  const added = useRef<string | null>(null);
 
-  // Подписка на события Ably для обновления списка продуктов в реальном времени
+  const hue = listId ? hueOf(listId) : 'hue-none';
+
   useEffect(() => {
-    if (!listId) return;
-    if (!process.env.NEXT_PUBLIC_ABLY_KEY) {
-      console.error('Ably public key is not set');
+    if (!gone) return;
+    showError('Этот список больше недоступен');
+    router.replace('/lists');
+  }, [gone, router]);
+
+  // Фон под «резинкой» прокрутки и строкой состояния — в цвет списка
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.add(hue);
+    root.style.background = 'var(--hue)';
+    return () => {
+      root.classList.remove(hue);
+      root.style.background = '';
+    };
+  }, [hue]);
+
+  const products = list?.products;
+  useEffect(() => {
+    if (!added.current) return;
+    document.getElementById(`p-${added.current}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    added.current = null;
+  }, [products]);
+
+  const { active, bought, left } = useMemo(() => {
+    const sorted = [...(products ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const inBought = (p: Product) => held[p.id] ?? p.checked;
+    return {
+      active: sorted.filter(p => !inBought(p)),
+      bought: sorted.filter(inBought),
+      left: sorted.filter(p => !p.checked).length,
+    };
+  }, [products, held]);
+
+  const total = products?.length ?? 0;
+
+  const toggle = (p: Product) => {
+    setHeld(h => ({ ...h, [p.id]: h[p.id] ?? p.checked }));
+    setTimeout(() => setHeld(({ [p.id]: _, ...rest }) => rest), 450);
+    edit(p.id, { checked: !p.checked });
+  };
+
+  const drop = (items: Product[], message: string) => {
+    remove(items);
+    showUndo(message, () => restore(items));
+  };
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const draft = parseProduct(text);
+    if (!draft.name) return;
+    setText('');
+    input.current?.focus();
+    const same = products?.find(p => p.name.toLowerCase() === draft.name.toLowerCase());
+    if (!same) {
+      added.current = add(draft);
       return;
     }
-    const ably = new Ably.Realtime({ key: process.env.NEXT_PUBLIC_ABLY_KEY });
-    const channel = ably.channels.get(`list-${listId}`);
-    const handler = (message: any) => {
-      if (message.name === "product-add") {
-        setProducts(prev => [...prev, message.data]);
-      } else if (message.name === "product-edit") {
-        setProducts(prev => prev.map(p => p.id === message.data.id ? message.data : p));
-      } else if (message.name === "product-delete") {
-        setProducts(prev => prev.filter(p => p.id !== message.data.productId));
-      }
-    };
-    channel.subscribe(handler);
-    return () => {
-      channel.unsubscribe(handler);
-      ably.close();
-    };
-  }, [listId]);
-
-  useEffect(() => { fetchData(); }, [fetchData]);
-
-  if (!session) {
-    return <div className="p-8">Требуется вход...</div>;
-  }
-
-  if (loading) {
-    return (
-      <div className="p-8 max-w-2xl mx-auto">
-        <ul className="flex flex-col gap-3 animate-pulse">
-          {Array.from({ length: 5 }).map((_, i) => (
-            <li key={i} className="flex items-center gap-3 bg-white rounded-xl shadow border border-gray-100 px-4 py-3">
-              <div className="h-5 w-5 bg-gray-200 rounded-full" />
-              <div className="flex-1 h-4 bg-gray-200 rounded" />
-              <div className="h-5 w-5 bg-gray-200 rounded-full" />
-              <div className="h-5 w-5 bg-gray-200 rounded-full" />
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  }
-
-  // Добавление продукта
-  const handleAddProduct = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newProduct.trim()) return;
-    const res = await fetch(`/api/lists/${listId}/products`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: newProduct }),
-    });
-    if (res.ok) {
-      setNewProduct('');
-      toast.success('Продукт добавлен!');
-    } else {
-      toast.error('Ошибка при добавлении продукта');
+    // Такой продукт уже есть: возвращаем его из купленных, а не заводим второй
+    added.current = same.id;
+    if (same.checked) edit(same.id, { checked: false, quantity: draft.quantity });
+    else {
+      if (draft.quantity > 1) edit(same.id, { quantity: draft.quantity });
+      showError(`«${same.name}» уже в списке`);
+      document.getElementById(`p-${same.id}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      added.current = null;
     }
   };
 
-  // Удаление продукта
-  const handleDeleteProduct = async (productId: string) => {
-    const res = await fetch(`/api/lists/${listId}/products`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ productId }),
-    });
-    if (res.ok) {
-      toast.success('Продукт удалён!');
-    } else {
-      toast.error('Ошибка при удалении продукта');
-    }
-  };
-
-  // Начать редактирование продукта
-  const handleStartEdit = (product: Product) => {
-    setEditProductId(product.id);
-    setEditProductName(product.name);
-    setEditProductQty(product.quantity);
-  };
-
-  // Сохранить изменения продукта
-  const handleSaveEdit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editProductId) return;
-    const res = await fetch(`/api/lists/${listId}/products`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ productId: editProductId, name: editProductName, quantity: editProductQty }),
-    });
-    if (res.ok) {
-      setEditProductId(null);
-      setEditProductName('');
-      setEditProductQty(1);
-      toast.success('Продукт обновлён!');
-    } else {
-      toast.error('Ошибка при редактировании продукта');
-    }
-  };
-
-  // Отметить продукт как купленный
-  const handleToggleChecked = async (product: Product) => {
-    const res = await fetch(`/api/lists/${listId}/products`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ productId: product.id, checked: !product.checked }),
-    });
-    if (res.ok) {
-      toast.success(!product.checked ? 'Отмечено как куплено!' : 'Снята отметка куплено');
-    } else {
-      toast.error('Ошибка при обновлении продукта');
-    }
-  };
-
-  // Добавление участника
-  const handleAddUser = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newUserEmail.trim()) return;
-    const res = await fetch(`/api/lists/${listId}/users`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: newUserEmail }),
-    });
-    if (res.ok) {
-      const userRes = await fetch(`/api/lists/${listId}/users`).then(r => r.json());
-      const newUser = userRes[userRes.length - 1];
-      setUsers(userRes);
-      setNewUserEmail('');
-      getSocket().emit('list-event', listId, { type: 'user-add', user: newUser });
-      toast.success('Участник добавлен!');
-    } else {
-      toast.error('Ошибка при добавлении участника');
-    }
-  };
-
-  // Удаление участника (только владелец или сам)
-  const handleDeleteUser = async (userId: string) => {
-    const res = await fetch(`/api/lists/${listId}/users`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId }),
-    });
-    if (res.ok) {
-      setUsers(prev => prev.filter(u => u.userId !== userId));
-      getSocket().emit('list-event', listId, { type: 'user-delete', userId });
-      toast.success('Участник удалён!');
-    } else {
-      toast.error('Ошибка при удалении участника');
-    }
-  };
-
-  // Покинуть список
-  const handleLeave = async () => {
-    const res = await fetch(`/api/lists/${listId}/users`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-    });
-    if (res.ok) {
-      router.push('/lists');
-      getSocket().emit('list-event', listId, { type: 'user-delete', userId: session.user.id });
-      toast.success('Вы покинули список');
-    } else {
-      toast.error('Ошибка при выходе из списка');
-    }
-  };
+  const ready = list && user;
 
   return (
-    <div className="max-w-2xl mx-auto p-4 sm:p-8">
-      {/* Прогресс-бар */}
-      <ProgressBar products={products} />
-      <div className="flex flex-row justify-between sm:items-center sm:justify-between mb-6 gap-2">
-        <div className="flex items-center gap-3">
-          <ShoppingCartIcon className="h-8 w-8 text-blue-500 drop-shadow" />
-          <h2 className="text-2xl font-bold text-gray-900 drop-shadow-sm">{listInfo ? listInfo.name : 'Список'}</h2>
-        </div>
-        <button
-          className="px-4 py-2 bg-gray-100 rounded-full shadow hover:bg-gray-200 text-sm flex items-center gap-2 w-auto min-w-[0]"
-          onClick={() => setShowUsersModal(true)}
+    <>
+      <Head>
+        <title>{list ? `${list.name} · U-List` : 'U-List'}</title>
+      </Head>
+      <div className={`${hue} mx-auto flex min-h-[100dvh] max-w-[720px] flex-col bg-hue`}>
+        <header className="px-4 pb-5 pt-[calc(env(safe-area-inset-top)+8px)] text-hue-ink">
+          <div className="-mx-1 flex items-center justify-between">
+            <button type="button" className="btn-icon" onClick={() => router.push('/lists')} aria-label="Мои списки">
+              <ChevronLeftIcon className="h-6 w-6" strokeWidth={2.4} />
+            </button>
+            {ready && (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  className="flex min-h-[44px] items-center gap-2 rounded-full px-2 text-[16px] font-semibold active:scale-95"
+                  onClick={() => setSheet('members')}
+                >
+                  <Avatars people={list.members} size={30} />
+                  {list.members.length === 1 ? 'Пригласить' : <span className="sr-only">Участники</span>}
+                </button>
+                <button type="button" className="btn-icon" onClick={() => setSheet('menu')} aria-label="Действия со списком">
+                  <EllipsisHorizontalIcon className="h-7 w-7" strokeWidth={2} />
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="px-2 pt-3">
+            {list ? (
+              <>
+                <h1 className="text-[30px] font-extrabold leading-tight tracking-[-0.02em] [overflow-wrap:anywhere]">{list.name}</h1>
+                <p className="mt-1 text-[17px] tabular-nums" aria-live="polite">
+                  {!total ? 'Пока пусто' : left ? `Осталось ${left} из ${total}` : 'Всё куплено'}
+                </p>
+                <div className={`mt-4 h-2.5 overflow-hidden rounded-full bg-hue-deep ${total ? '' : 'invisible'}`} aria-hidden>
+                  <div
+                    className="h-full rounded-full bg-hue-solid transition-[width] duration-500"
+                    style={{ width: total ? `${((total - left) / total) * 100}%` : 0 }}
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="h-[92px]" />
+            )}
+          </div>
+        </header>
+
+        <main className="flex-1 rounded-t-[32px] bg-card px-2 pb-6 pt-3 sm:px-4">
+          {(waiting || error) && (
+            <p role="status" className="mx-2 mb-2 flex items-center gap-3 rounded-[20px] bg-well px-4 py-3 text-[16px]">
+              <ArrowPathIcon className="h-5 w-5 shrink-0" strokeWidth={2} />
+              <span className="flex-1">
+                {waiting ? 'Нет связи. Изменения сохранены здесь и отправятся позже.' : error}
+              </span>
+              {!waiting && (
+                <button type="button" className="min-h-[32px] font-semibold underline underline-offset-4" onClick={reload}>Повторить</button>
+              )}
+            </p>
+          )}
+
+          {!list && !error && (
+            <div className="grid gap-7 px-3 py-4" aria-label="Загрузка">
+              {['60%', '40%', '72%', '50%'].map(width => (
+                <div key={width} className="flex items-center gap-4">
+                  <div className="bone h-7 w-7" />
+                  <div className="bone h-4" style={{ width }} />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {list && !total && (
+            <div className="px-6 py-14 text-center">
+              <h2 className="mb-2 text-[22px] font-bold">Что нужно купить?</h2>
+              <p className="mx-auto max-w-[30ch] text-[17px] leading-relaxed text-soft">
+                Пишите внизу по одному продукту. Можно сразу с количеством: «Молоко x2».
+              </p>
+            </div>
+          )}
+
+          <ul>
+            {active.map(p => <Row key={p.id} product={p} onToggle={() => toggle(p)} onEdit={() => setEditing(p)} />)}
+          </ul>
+
+          {bought.length > 0 && (
+            <section>
+              <div className="mt-3 flex items-center justify-between px-3">
+                <h2 className="text-[16px] font-semibold text-soft">Куплено: {bought.length}</h2>
+                <button
+                  type="button"
+                  className="min-h-[44px] text-[16px] font-semibold text-hue-solid"
+                  onClick={() => drop(bought, bought.length === 1 ? `«${bought[0].name}» убран` : `Убрано: ${bought.length}`)}
+                >
+                  Убрать купленное
+                </button>
+              </div>
+              <ul>
+                {bought.map(p => <Row key={p.id} product={p} onToggle={() => toggle(p)} onEdit={() => setEditing(p)} />)}
+              </ul>
+            </section>
+          )}
+        </main>
+
+        <form
+          onSubmit={submit}
+          className="sticky z-10 flex gap-2 border-t border-line bg-card px-4 pt-3"
+          style={{ bottom: 'var(--kb)', paddingBottom: 'var(--safe-b)' }}
         >
-          <UserGroupIcon className="h-5 w-5 text-blue-500" />
-          <span className="max-sm:hidden">Участники</span>
-        </button>
-      </div>
-      <div className="mb-10">
-        <h3 className="text-xl font-semibold mb-3 flex items-center gap-2">
-          <CheckCircleIcon className="h-6 w-6 text-green-500" />
-          Продукты
-        </h3>
-        <form onSubmit={handleAddProduct} className="flex md:flex-row flex-col gap-2 mb-6">
           <input
-            className="border rounded-[18px] px-3 py-2 flex-1 shadow focus:ring-2 focus:ring-blue-200 transition"
-            value={newProduct || ""}
-            onChange={e => setNewProduct(e.target.value)}
-            placeholder="Название продукта"
+            ref={input}
+            className="field"
+            value={text}
+            maxLength={120}
+            disabled={!ready}
+            onChange={e => setText(e.target.value)}
+            placeholder="Добавить продукт"
+            aria-label="Новый продукт"
+            enterKeyHint="send"
+            autoComplete="off"
           />
-          <button className="bg-blue-600 text-white rounded-full shadow px-6 py-2 font-semibold hover:bg-blue-700 transition">
-            + Добавить
+          <button
+            className="grid h-[52px] w-[52px] shrink-0 place-items-center rounded-full bg-hue-solid text-hue-on transition active:scale-90 disabled:opacity-40"
+            disabled={!text.trim()}
+            aria-label="Добавить"
+          >
+            <PlusIcon className="h-6 w-6" strokeWidth={2.6} />
           </button>
         </form>
-        <ul className="flex flex-col gap-3">
-          {products
-            .slice()
-            .sort((a, b) => {
-              if (a.checked !== b.checked) return a.checked ? 1 : -1;
-              if (a.createdAt && b.createdAt) {
-                return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
-              }
-              return 0;
-            })
-            .map(p => (
-              <li key={p.id} className={`flex items-center gap-3 bg-white rounded-xl shadow border border-gray-100 px-4 py-3 group transition ${p.checked ? 'opacity-60' : ''}`}>
-                {editProductId !== p.id && (
-                  <input
-                    type="checkbox"
-                    checked={p.checked}
-                    onChange={() => handleToggleChecked(p)}
-                    className="accent-green-600 h-5 w-5"
-                  />
-                )}
-                {editProductId === p.id && editProductName !== undefined && editProductQty !== undefined ? (
-                  <form onSubmit={handleSaveEdit} className="flex flex-col gap-2 items-stretch flex-1">
-                    <div className="flex gap-2">
-                      <input
-                        className="border rounded px-2 py-1 flex-1"
-                        value={editProductName}
-                        onChange={e => setEditProductName(e.target.value)}
-                      />
-                      <input
-                        type="number"
-                        min={1}
-                        className="border rounded px-2 py-1 w-16"
-                        value={editProductQty}
-                        onChange={e => setEditProductQty(Number(e.target.value))}
-                      />
-                    </div>
-                    <div className="flex gap-2 justify-end">
-                      <button className="bg-green-600 text-white px-2 py-1 rounded-full shadow hover:bg-green-700 transition flex items-center gap-1" type="submit">
-                        <CheckCircleIcon className="h-5 w-5" /> Сохранить
-                      </button>
-                      <button className="bg-gray-300 px-2 py-1 rounded-full shadow hover:bg-gray-400 transition flex items-center gap-1" type="button" onClick={() => setEditProductId(null)}>
-                        Отмена
-                      </button>
-                    </div>
-                  </form>
-                ) : (
-                  <>
-                    <span className={`flex-1 ${p.checked ? 'line-through text-gray-400' : ''}`}>
-                      {p.name}{p.quantity > 1 ? ` (x${p.quantity})` : ''}
-                    </span>
-                    <button onClick={() => handleStartEdit(p)} className="text-blue-500 hover:bg-blue-50 rounded-full p-1 transition" title="Редактировать">
-                      <PencilSquareIcon className="h-5 w-5" />
-                    </button>
-                    <button onClick={() => handleDeleteProduct(p.id)} className="text-red-500 hover:bg-red-50 rounded-full p-1 transition" title="Удалить">
-                      <TrashIcon className="h-5 w-5" />
-                    </button>
-                  </>
-                )}
-              </li>
-            ))}
-        </ul>
+
+        {ready && (
+          <>
+            <ProductEditor
+              product={editing}
+              onClose={() => setEditing(null)}
+              onSave={change => editing && edit(editing.id, change)}
+              onRemove={() => editing && drop([editing], `«${editing.name}» убран`)}
+            />
+            <Members open={sheet === 'members'} onClose={() => setSheet(null)} list={list} me={user.id} onChange={reload} />
+            <ListMenu
+              open={sheet === 'menu'}
+              onClose={() => setSheet(null)}
+              list={list}
+              me={user.id}
+              onChange={reload}
+              onUncheckAll={uncheckAll}
+            />
+          </>
+        )}
       </div>
-      {/* Модалка участников */}
-      {showUsersModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black bg-opacity-40">
-          <div className="bg-white rounded-2xl shadow-2xl p-4 sm:p-6 w-[95vw] max-w-xs sm:max-w-md relative border border-gray-100">
-            <button
-              className="absolute top-2 right-2 text-gray-400 hover:text-gray-700 text-2xl font-bold"
-              onClick={() => setShowUsersModal(false)}
-              aria-label="Закрыть"
-            >
-              ×
-            </button>
-            <h3 className="text-lg font-semibold mb-3 text-center">Участники</h3>
-            <form onSubmit={handleAddUser} className="flex md:flex-row flex-col gap-2 mb-3">
-              <input
-                className="border rounded-full px-3 py-1 flex-1 text-sm shadow-sm focus:ring-2 focus:ring-blue-200 transition"
-                value={newUserEmail || ""}
-                onChange={e => setNewUserEmail(e.target.value)}
-                placeholder="Email участника"
-              />
-              <button className="bg-blue-600 text-white px-4 py-1 rounded-full shadow hover:bg-blue-700 transition text-sm">Добавить</button>
-            </form>
-            <ul className="space-y-2 max-h-48 overflow-y-auto pr-1">
-              {users.map(u => (
-                <li key={u.id} className="flex items-center gap-2 justify-between bg-gray-50 rounded-lg px-3 py-2 text-sm">
-                  <span className="truncate max-w-[120px]">{u.user?.name || u.user?.email}</span>
-                  {(u.userId === session.user.id) ? (
-                    <button onClick={handleLeave} className="text-orange-600 bg-orange-100 hover:bg-orange-200 rounded-full px-3 py-1 text-xs font-medium transition">Покинуть</button>
-                  ) : (
-                    <button onClick={() => handleDeleteUser(u.userId)} className="text-red-600 bg-red-100 hover:bg-red-200 rounded-full px-3 py-1 text-xs font-medium transition">Удалить</button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </div>
-        </div>
-      )}
-      <button onClick={() => router.push('/lists')} className="mt-8 px-6 py-2 bg-blue-600 text-white rounded-full shadow font-semibold hover:bg-blue-700 transition text-base">
-        Назад к спискам
-      </button>
-    </div>
+    </>
   );
 }
-
-// Прогресс-бар компонент
-function ProgressBar({ products }: { products: Product[] }) {
-  const total = products.length;
-  const bought = products.filter(p => p.checked).length;
-  const percent = total === 0 ? 0 : Math.round((bought / total) * 100);
-  return (
-    <div className="mb-6">
-      <div className="flex justify-between items-center mb-1">
-        <span className="text-xs text-gray-500">Прогресс покупок</span>
-        <span className="text-xs text-gray-500">{bought}/{total}</span>
-      </div>
-      <div className="w-full h-3 bg-gray-200 rounded-full overflow-hidden">
-        <div
-          className="h-full bg-blue-500 transition-all"
-          style={{ width: `${percent}%` }}
-        />
-      </div>
-    </div>
-  );
-} 
